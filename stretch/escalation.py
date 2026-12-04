@@ -1,18 +1,49 @@
+from datetime import timedelta
+
+from lib.clock import parse_utc, utc
+
+
 def validate_raci(change_raci: dict) -> dict:
-    """Nhận {vai_trò: "A"|"R"|"C"|"I"}. Trả {"valid": bool, "accountable": tên vai trò A hoặc None}.
-    Hợp lệ khi có đúng một A và ít nhất một R.
-    """
-    raise NotImplementedError("TODO S10: validate_raci")
+    """Validate that a RACI mapping has exactly one Accountable (A) and at least one Responsible (R)."""
+    a_roles = [role for role, code in change_raci.items() if code == "A"]
+    r_roles = [role for role, code in change_raci.items() if code == "R"]
+    valid = len(a_roles) == 1 and len(r_roles) >= 1
+    return {
+        "valid": valid,
+        "accountable": a_roles[0] if len(a_roles) == 1 else None,
+    }
 
 
 def escalation_decision(incident: dict, charter: dict) -> dict:
-    """Áp charter cho một sự cố. Trả dict gồm:
-    incident_id; decider và exception_approver theo severity; respond_by = detected_at + respond_minutes
-    (ISO UTC, hậu tố Z); notify = id consumer đọc ít nhất một cột bị ảnh hưởng, sắp theo id;
-    consulted = các vai trò "C" trong change_raci, sắp theo tên;
-    evidence = ["results/gate.json", "results/ci/summary.json", "results/lineage/full/events.jsonl"].
-    Severity không có trong charter thì báo ValueError.
+    """Compute incident escalation decision, SLA deadline, and notification list from charter."""
+    severity = incident.get("severity")
+    esc_map = {row["severity"]: row for row in charter.get("escalation", [])}
+    if severity not in esc_map:
+        raise ValueError(f"Severity không tồn tại trong charter: {severity}")
+    rule = esc_map[severity]
 
-    Khi bị kẹt, xem Track 5 Ngày 2 (charter) và Ngày 5 (leo thang).
-    """
-    raise NotImplementedError("TODO S10: escalation_decision")
+    detected_at = parse_utc(incident["detected_at"])
+    respond_by = utc(detected_at + timedelta(minutes=rule["respond_minutes"]))
+
+    inc_cols = set(incident.get("columns", []))
+    notify = sorted(
+        consumer["id"]
+        for consumer in charter.get("consumers", [])
+        if set(consumer.get("columns", [])) & inc_cols
+    )
+    consulted = sorted(
+        role for role, code in charter.get("change_raci", {}).items() if code == "C"
+    )
+    return {
+        "incident_id": incident["id"],
+        "decider": rule["decider"],
+        "exception_approver": rule["exception_approver"],
+        "respond_by": respond_by,
+        "notify": notify,
+        "consulted": consulted,
+        "evidence": [
+            "results/gate.json",
+            "results/ci/summary.json",
+            "results/lineage/full/events.jsonl",
+        ],
+    }

@@ -1,30 +1,69 @@
-"""S13: xuất kết quả chất lượng thành metric Prometheus (Track 5 / Module 6: Prometheus + Grafana).
+"""S13: xuất kết quả chất lượng thành metric Prometheus (Track 5 / Module 6: Prometheus + Grafana)."""
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 
-Job batch không sống đủ lâu để Prometheus scrape, nên mẫu chuẩn là đẩy lên Pushgateway
-rồi Prometheus scrape Pushgateway với honor_labels: true. Bài này viết định dạng text exposition
-bằng tay để hiểu nó; khi làm thật có thể dùng prometheus-client (CollectorRegistry + push_to_gateway).
-"""
+from lib.clock import parse_utc
 
 ACTION_LEVEL = {"PASS": 0, "WARN": 1, "QUARANTINE": 2, "HOLD": 3}
 
 
+def _escape_label(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+def _labels(dimension: str, rule_id: str) -> str:
+    return f'{{dimension="{_escape_label(dimension)}",rule_id="{_escape_label(rule_id)}"}}'
+
+
 def render_metrics(rules: list, batch_action: str, finished_at: str) -> str:
-    """Nhận kết quả luật [{"rule_id", "dimension", "pass_rate" (0–100 hoặc None), "eligible_count"}],
-    hành động của batch (PASS/WARN/QUARANTINE/HOLD) và mốc kết thúc UTC "...Z".
-    Trả văn bản text exposition 0.0.4, mỗi họ metric có dòng # HELP và # TYPE gauge:
-    - n20_quality_rule_pass_ratio{dimension,rule_id}: pass_rate / 100, làm tròn 4 chữ số.
-      Luật có pass_rate None (không có hàng đủ điều kiện) thì bỏ qua, không phát NaN.
-    - n20_quality_rule_eligible_rows{dimension,rule_id}: eligible_count (mọi luật).
-    - n20_quality_batch_action_level: theo ACTION_LEVEL.
-    - n20_quality_last_success_timestamp_seconds: epoch giây của finished_at, chỉ khi batch PASS hoặc WARN.
-    Nhãn sắp theo tên; giá trị nhãn thoát \\ thành \\\\, " thành \\" và xuống dòng thành \\n.
-    Mẫu trong cùng họ sắp theo rule_id. Văn bản kết thúc bằng một ký tự xuống dòng.
-    """
-    raise NotImplementedError("TODO S13: render_metrics")
+    """Render Prometheus text exposition 0.0.4 metrics for rule quality and batch action."""
+    if batch_action not in ACTION_LEVEL:
+        raise ValueError(f"batch_action không hợp lệ: {batch_action}")
+
+    ordered_rules = sorted(rules, key=lambda r: r["rule_id"])
+    lines: list[str] = []
+
+    lines.append("# HELP n20_quality_rule_pass_ratio Rule pass ratio in [0, 1].")
+    lines.append("# TYPE n20_quality_rule_pass_ratio gauge")
+    for r in ordered_rules:
+        if r.get("pass_rate") is None:
+            continue
+        ratio = round(r["pass_rate"] / 100.0, 4)
+        lines.append(f'n20_quality_rule_pass_ratio{_labels(r["dimension"], r["rule_id"])} {ratio}')
+
+    lines.append("# HELP n20_quality_rule_eligible_rows Eligible row count per rule.")
+    lines.append("# TYPE n20_quality_rule_eligible_rows gauge")
+    for r in ordered_rules:
+        lines.append(
+            f'n20_quality_rule_eligible_rows{_labels(r["dimension"], r["rule_id"])} {r["eligible_count"]}'
+        )
+
+    lines.append("# HELP n20_quality_batch_action_level Batch action severity level (0=PASS..3=HOLD).")
+    lines.append("# TYPE n20_quality_batch_action_level gauge")
+    lines.append(f"n20_quality_batch_action_level {ACTION_LEVEL[batch_action]}")
+
+    if batch_action in ("PASS", "WARN"):
+        epoch = int(parse_utc(finished_at).timestamp())
+        lines.append(
+            "# HELP n20_quality_last_success_timestamp_seconds Unix timestamp of last PASS or WARN batch."
+        )
+        lines.append("# TYPE n20_quality_last_success_timestamp_seconds gauge")
+        lines.append(f"n20_quality_last_success_timestamp_seconds {epoch}")
+
+    return "\n".join(lines) + "\n"
 
 
 def push_metrics(text: str, gateway_url: str, job: str = "n20_quality") -> int:
-    """Tùy chọn, cần Pushgateway (compose profile obs). Gửi PUT {gateway_url}/metrics/job/{job}
-    với Content-Type "text/plain; version=0.0.4". Trả mã HTTP. Chỉ chạy với địa chỉ 127.0.0.1.
-    """
-    raise NotImplementedError("TODO S13: push_metrics")
+    """Push rendered exposition text to a local Pushgateway bound to 127.0.0.1."""
+    parsed = urlsplit(gateway_url)
+    if parsed.hostname != "127.0.0.1":
+        raise ValueError("Chỉ cho phép đẩy metric tới 127.0.0.1")
+    url = gateway_url.rstrip("/") + f"/metrics/job/{job}"
+    req = Request(
+        url,
+        data=text.encode("utf-8"),
+        method="PUT",
+        headers={"Content-Type": "text/plain; version=0.0.4"},
+    )
+    with urlopen(req, timeout=10) as resp:
+        return resp.status
